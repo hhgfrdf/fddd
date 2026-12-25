@@ -860,6 +860,7 @@ def process_job(uid, job):
 
         forward_map = [
             ("GTA6_WithSub.txt",       hits_paths["gta6_with_sub"]),
+            ("GTA6_NoSub.txt",         hits_paths["gta6_no_sub"]),
             ("GamePass_Essential.txt", hits_paths["gamepass_essential"]),
             ("PC_GamePass.txt",        hits_paths["pc_gamepass"]),
             ("GamePass_Ultimate.txt",  hits_paths["gamepass_ultimate"]),
